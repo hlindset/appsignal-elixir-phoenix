@@ -18,4 +18,7 @@ and produced no transaction of their own.
 
 Each handler now closes the span it opened, the root span's lifetime is the
 request rather than the endpoint plug, and any span left over from an earlier
-request is discarded when the next one starts.
+request is discarded when the next one starts. Spans are tracked per event as a
+stack, so that a request through a `forward`ed router -- which dispatches inside
+another dispatch -- closes both of them, and only spans still registered are
+closed, so that `Appsignal.Tracer.ignore/0` keeps suppressing a request.

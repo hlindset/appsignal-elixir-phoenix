@@ -39,20 +39,25 @@ defmodule Appsignal.Phoenix.EventHandler do
   end
 
   def phoenix_endpoint_start(_event, _measurements, _metadata, _config) do
+    # This event starts a request, and `discard_stale_spans/0` leaves nothing
+    # registered for the process, so this span is the request's root span.
+    #
+    # Unconditionally, rather than skipping when a span is already open: a span
+    # left open by a request that produced no terminal event is indistinguishable
+    # from one belonging to an enclosing request, and recovering from the former
+    # matters more than nesting the latter. The cost is that a Phoenix endpoint
+    # forwarded to from another loses the outer request's span.
     discard_stale_spans()
 
-    # This span's lifetime is the request, so it is the request's root span:
-    # `discard_stale_spans/0` has just made sure nothing else is registered for
-    # this process to parent it to.
     span =
       "http_request"
-      |> @tracer.create_span(nil)
+      |> @tracer.create_span(@tracer.current_span())
       |> @span.set_attribute("appsignal:category", "call.phoenix_endpoint")
 
-    put_span(:endpoint, span)
+    push_span(:endpoint, span)
   end
 
-  def phoenix_endpoint_stop(_event, _measurements, metadata, _config) do
+  def phoenix_endpoint_stop(_event, _measurements, _metadata, _config) do
     # `Plug.Telemetry` emits this event from a `Plug.Conn.register_before_send/2`
     # callback, so it fires during `send_resp/3` -- while the controller action
     # is still running, and before `[:phoenix, :router_dispatch, :stop]`, which
@@ -64,8 +69,8 @@ defmodule Appsignal.Phoenix.EventHandler do
     # that halted before the router, `Plug.Static`, or an error page rendered by
     # `Phoenix.Endpoint.RenderErrors` for a `Phoenix.Router.NoRouteError` -- and
     # this is the last event for the request, so close the root span here.
-    if open?(:endpoint) and not open?(:router_dispatch) do
-      close_request(metadata)
+    unless open?(:router_dispatch) do
+      close_spans([pop_span(:endpoint)])
     end
   end
 
@@ -77,11 +82,21 @@ defmodule Appsignal.Phoenix.EventHandler do
       |> @tracer.create_span(parent)
       |> @span.set_attribute("appsignal:category", "call.phoenix_router_dispatch")
 
-    put_span(:router_dispatch, span)
+    push_span(:router_dispatch, span)
   end
 
   def phoenix_router_dispatch_stop(_event, _measurements, metadata, _config) do
-    close_request(metadata)
+    _ = set_span_data(@tracer.root_span(), metadata)
+
+    dispatch = pop_span(:router_dispatch)
+
+    if open?(:router_dispatch) do
+      # A `forward`ed router dispatches inside another one\'s dispatch. The outer
+      # dispatch is still in flight and closes the request\'s root span.
+      close_spans([dispatch])
+    else
+      close_spans([dispatch, pop_span(:endpoint)])
+    end
   end
 
   def phoenix_router_dispatch_exception(
@@ -120,7 +135,7 @@ defmodule Appsignal.Phoenix.EventHandler do
     # noise than the silence it replaces. Reporting these raises at all is a
     # behaviour change that belongs in its own discussion; this handler only
     # keeps the span from outliving the request.
-    if open?(:endpoint) do
+    if in_request?() do
       discard_request()
     end
   end
@@ -144,7 +159,7 @@ defmodule Appsignal.Phoenix.EventHandler do
       |> @span.add_error(:error, reason, stack)
       |> set_span_data(%{conn: conn})
 
-    close_spans([take_span(:render), take_span(:router_dispatch), take_span(:endpoint), span])
+    close_spans(take_spans() ++ [span])
 
     # `Phoenix.Endpoint.RenderErrors` renders an error page after this event,
     # which emits render and endpoint events of its own. Ignoring the process
@@ -170,21 +185,11 @@ defmodule Appsignal.Phoenix.EventHandler do
       )
       |> @span.set_attribute("appsignal:category", "render.phoenix_template")
 
-    put_span(:render, span)
+    push_span(:render, span)
   end
 
   def phoenix_template_render_stop(_event, _measurements, _metadata, _config) do
-    close_spans([take_span(:render)])
-  end
-
-  # Records the request's data on its root span and closes every span this
-  # module opened for it, innermost first. The root span is the one opened for
-  # `[:phoenix, :endpoint, :start]`, unless the endpoint does not plug
-  # `Plug.Telemetry`, in which case the dispatch span is the root span.
-  defp close_request(metadata) do
-    _ = set_span_data(@tracer.root_span(), metadata)
-
-    close_spans([take_span(:render), take_span(:router_dispatch), take_span(:endpoint)])
+    close_spans([pop_span(:render)])
   end
 
   defp set_span_data(span, %{conn: conn} = metadata) do
@@ -231,33 +236,56 @@ defmodule Appsignal.Phoenix.EventHandler do
   # closes the span it opened. All of a request's events are emitted from the
   # process serving it, and `[:phoenix, :endpoint, :start]` clears these keys, so
   # a process serving one request after another does not carry them over.
-  defp put_span(key, span), do: Process.put(pdict_key(key), span)
+  # A stack rather than a slot per event, because these events nest: `forward`ing
+  # to another router runs a second `router_dispatch` inside the first.
+  defp push_span(key, span), do: Process.put(pdict_key(key), [span | stack(key)])
 
-  defp take_span(key), do: Process.delete(pdict_key(key))
+  defp pop_span(key) do
+    case stack(key) do
+      [] ->
+        nil
 
-  defp open?(key), do: Process.get(pdict_key(key), :closed) != :closed
+      [span | rest] ->
+        _ = Process.put(pdict_key(key), rest)
+        span
+    end
+  end
+
+  defp stack(key), do: Process.get(pdict_key(key), [])
+
+  defp open?(key), do: stack(key) != []
+
+  defp in_request?, do: open?(:endpoint) or open?(:router_dispatch)
 
   defp pdict_key(key), do: {__MODULE__, key}
 
-  defp forget_spans do
-    _ = take_span(:render)
-    _ = take_span(:router_dispatch)
-    _ = take_span(:endpoint)
-
-    :ok
+  # Every span still open for the request, innermost first.
+  defp take_spans do
+    Enum.flat_map([:render, :router_dispatch, :endpoint], fn key ->
+      spans = stack(key)
+      _ = Process.delete(pdict_key(key))
+      spans
+    end)
   end
 
+  # Only spans that are still registered get closed. `Appsignal.Span.close/1`
+  # goes straight to the extension, so closing a struct we happen to be holding
+  # would report a span that `Appsignal.Tracer.ignore/0` had deliberately
+  # dropped -- the documented way for an application to skip a request, and what
+  # `Appsignal.Phoenix.LiveView` does when a disconnected mount raises.
   defp close_spans(spans) do
+    registered = Enum.map(@tracer.lookup(self()), fn {_pid, span} -> span end)
+
     spans
     |> Enum.uniq()
-    |> Enum.reject(&is_nil/1)
+    |> Enum.filter(&(&1 in registered))
     |> Enum.each(fn span -> @tracer.close_span(span) end)
   end
 
   # Drops the request's spans without closing them, so that nothing is reported
   # for it.
   defp discard_request do
-    forget_spans()
+    _ = take_spans()
     delete_spans()
   end
 
@@ -274,16 +302,19 @@ defmodule Appsignal.Phoenix.EventHandler do
   # emits no `error_rendered` either. Dropping the leftovers bounds any such
   # sequence to the one request it happened in.
   defp discard_stale_spans do
-    forget_spans()
+    _ = take_spans()
 
     case @tracer.lookup(self()) do
       [] ->
         :ok
 
-      # Left behind by a previous request that ended in an exception. Clearing
-      # it is what re-enables tracing for this connection.
+      # The process is ignored. That may be left over from an earlier request on
+      # this connection that ended in an exception, or the application may have
+      # called `Appsignal.Tracer.ignore/0` for this one -- from a plug ahead of
+      # `Plug.Telemetry`, say. Nothing distinguishes the two, and clearing a
+      # deliberate one would report a request we were asked to skip, so leave it.
       [{_pid, :ignore}] ->
-        delete_spans()
+        :ok
 
       stale ->
         _ =
