@@ -12,8 +12,10 @@ defmodule Appsignal.Phoenix.EventHandlerTest do
   describe "after receiving an endpoint-start event" do
     setup [:create_root_span, :endpoint_start_event]
 
-    test "starts a child span", %{span: parent} do
-      assert {:ok, [{"http_request", ^parent}]} = Test.Tracer.get(:create_span)
+    # A request is starting, so the span created in `create_root_span/1` is
+    # provably left over from an earlier one: this span is the request's root.
+    test "starts a root span, discarding the span left over from an earlier request" do
+      assert {:ok, [{"http_request", nil}]} = Test.Tracer.get(:create_span)
     end
 
     test "sets the span's category" do
@@ -146,8 +148,8 @@ defmodule Appsignal.Phoenix.EventHandlerTest do
       assert {:ok, [{%Span{}, :error, %RuntimeError{}, []}]} = Test.Span.get(:add_error)
     end
 
-    test "closes the root span" do
-      assert {:ok, [{%Span{}}]} = Test.Tracer.get(:close_span)
+    test "closes the dispatch span and the root span" do
+      assert {:ok, [{%Span{}}, {%Span{}}]} = Test.Tracer.get(:close_span)
     end
 
     test "sets the root span's sample data" do
@@ -194,8 +196,8 @@ defmodule Appsignal.Phoenix.EventHandlerTest do
       assert {:ok, [{%Span{}, :error, %RuntimeError{}, []}]} = Test.Span.get(:add_error)
     end
 
-    test "closes the root span" do
-      assert {:ok, [{%Span{}}]} = Test.Tracer.get(:close_span)
+    test "closes the dispatch span and the root span" do
+      assert {:ok, [{%Span{}}, {%Span{}}]} = Test.Tracer.get(:close_span)
     end
   end
 
@@ -233,8 +235,8 @@ defmodule Appsignal.Phoenix.EventHandlerTest do
               ]} = Test.Span.get(:add_error)
     end
 
-    test "closes the root span" do
-      assert {:ok, [{%Span{}}]} = Test.Tracer.get(:close_span)
+    test "closes the dispatch span and the root span" do
+      assert {:ok, [{%Span{}}, {%Span{}}]} = Test.Tracer.get(:close_span)
     end
   end
 

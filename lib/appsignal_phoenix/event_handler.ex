@@ -12,6 +12,7 @@ defmodule Appsignal.Phoenix.EventHandler do
       [:phoenix, :router_dispatch, :start] => &__MODULE__.phoenix_router_dispatch_start/4,
       [:phoenix, :router_dispatch, :stop] => &__MODULE__.phoenix_router_dispatch_stop/4,
       [:phoenix, :router_dispatch, :exception] => &__MODULE__.phoenix_router_dispatch_exception/4,
+      [:phoenix, :error_rendered] => &__MODULE__.phoenix_error_rendered/4,
       [:phoenix, :controller, :render, :start] => &__MODULE__.phoenix_template_render_start/4,
       [:phoenix, :controller, :render, :stop] => &__MODULE__.phoenix_template_render_stop/4,
       [:phoenix, :controller, :render, :exception] => &__MODULE__.phoenix_template_render_stop/4
@@ -38,29 +39,49 @@ defmodule Appsignal.Phoenix.EventHandler do
   end
 
   def phoenix_endpoint_start(_event, _measurements, _metadata, _config) do
-    parent = @tracer.current_span()
+    discard_stale_spans()
 
-    "http_request"
-    |> @tracer.create_span(parent)
-    |> @span.set_attribute("appsignal:category", "call.phoenix_endpoint")
+    # This span's lifetime is the request, so it is the request's root span:
+    # `discard_stale_spans/0` has just made sure nothing else is registered for
+    # this process to parent it to.
+    span =
+      "http_request"
+      |> @tracer.create_span(nil)
+      |> @span.set_attribute("appsignal:category", "call.phoenix_endpoint")
+
+    put_span(:endpoint, span)
   end
 
-  def phoenix_endpoint_stop(_event, _measurements, _metadata, _config) do
-    @tracer.close_span(@tracer.current_span())
+  def phoenix_endpoint_stop(_event, _measurements, metadata, _config) do
+    # `Plug.Telemetry` emits this event from a `Plug.Conn.register_before_send/2`
+    # callback, so it fires during `send_resp/3` -- while the controller action
+    # is still running, and before `[:phoenix, :router_dispatch, :stop]`, which
+    # is the event that names the transaction and sets its parameters. The root
+    # span has to outlive this event whenever a dispatch is in flight, and that
+    # dispatch's own terminal event closes it.
+    #
+    # Without a dispatch, the response came from the endpoint itself -- a plug
+    # that halted before the router, `Plug.Static`, or an error page rendered by
+    # `Phoenix.Endpoint.RenderErrors` for a `Phoenix.Router.NoRouteError` -- and
+    # this is the last event for the request, so close the root span here.
+    if open?(:endpoint) and not open?(:router_dispatch) do
+      close_request(metadata)
+    end
   end
 
   def phoenix_router_dispatch_start(_event, _measurements, _metadata, _config) do
     parent = @tracer.current_span()
 
-    "http_request"
-    |> @tracer.create_span(parent)
-    |> @span.set_attribute("appsignal:category", "call.phoenix_router_dispatch")
+    span =
+      "http_request"
+      |> @tracer.create_span(parent)
+      |> @span.set_attribute("appsignal:category", "call.phoenix_router_dispatch")
+
+    put_span(:router_dispatch, span)
   end
 
   def phoenix_router_dispatch_stop(_event, _measurements, metadata, _config) do
-    _root_span = set_span_data(@tracer.root_span(), metadata)
-
-    @tracer.close_span(@tracer.current_span())
+    close_request(metadata)
   end
 
   def phoenix_router_dispatch_exception(
@@ -81,6 +102,18 @@ defmodule Appsignal.Phoenix.EventHandler do
     add_error(@tracer.root_span(), conn, reason, stack)
   end
 
+  def phoenix_error_rendered(_event, _measurements, metadata, _config) do
+    # `Phoenix.Endpoint.RenderErrors` has rendered an error page, so the request
+    # is over. Every other path has closed the root span by the time this event
+    # arrives; this one catches the exception `Phoenix.Router.__call__/5` never
+    # reports. It emits `[:phoenix, :router_dispatch, :start]` before running the
+    # pipeline, but only wraps the controller call in its `try/rescue`, so a
+    # raise in a pipeline plug emits neither `:stop` nor `:exception`.
+    if open?(:endpoint) do
+      close_request(metadata)
+    end
+  end
+
   defp add_error(
          span,
          conn,
@@ -95,11 +128,16 @@ defmodule Appsignal.Phoenix.EventHandler do
   defp add_error(span, conn, reason, stack), do: do_add_error(span, conn, reason, stack)
 
   defp do_add_error(span, conn, reason, stack) do
-    span
-    |> @span.add_error(:error, reason, stack)
-    |> set_span_data(%{conn: conn})
-    |> @tracer.close_span()
+    _ =
+      span
+      |> @span.add_error(:error, reason, stack)
+      |> set_span_data(%{conn: conn})
 
+    close_spans([take_span(:render), take_span(:router_dispatch), take_span(:endpoint), span])
+
+    # `Phoenix.Endpoint.RenderErrors` renders an error page after this event,
+    # which emits render and endpoint events of its own. Ignoring the process
+    # keeps that from being reported as a request of its own.
     @tracer.ignore()
   end
 
@@ -113,16 +151,29 @@ defmodule Appsignal.Phoenix.EventHandler do
         "phoenix_view" => module_name(metadata.view)
       })
 
-    "http_request"
-    |> @tracer.create_span(parent)
-    |> @span.set_name(
-      "Render #{inspect(metadata.template)} (#{metadata.format}) template from #{module_name(metadata.view)}"
-    )
-    |> @span.set_attribute("appsignal:category", "render.phoenix_template")
+    span =
+      "http_request"
+      |> @tracer.create_span(parent)
+      |> @span.set_name(
+        "Render #{inspect(metadata.template)} (#{metadata.format}) template from #{module_name(metadata.view)}"
+      )
+      |> @span.set_attribute("appsignal:category", "render.phoenix_template")
+
+    put_span(:render, span)
   end
 
   def phoenix_template_render_stop(_event, _measurements, _metadata, _config) do
-    @tracer.close_span(@tracer.current_span())
+    close_spans([take_span(:render)])
+  end
+
+  # Records the request's data on its root span and closes every span this
+  # module opened for it, innermost first. The root span is the one opened for
+  # `[:phoenix, :endpoint, :start]`, unless the endpoint does not plug
+  # `Plug.Telemetry`, in which case the dispatch span is the root span.
+  defp close_request(metadata) do
+    _ = set_span_data(@tracer.root_span(), metadata)
+
+    close_spans([take_span(:render), take_span(:router_dispatch), take_span(:endpoint)])
   end
 
   defp set_span_data(span, %{conn: conn} = metadata) do
@@ -156,4 +207,68 @@ defmodule Appsignal.Phoenix.EventHandler do
   defp module_name("Elixir." <> module), do: module
   defp module_name(module) when is_binary(module), do: module
   defp module_name(module), do: module |> to_string() |> module_name()
+
+  # Telemetry handlers are given no per-invocation state, so a `*_stop` handler
+  # cannot tell which span its matching `*_start` handler opened. Closing
+  # `Appsignal.Tracer.current_span/0` instead only works as long as every span
+  # in the process is opened and closed in perfect stack order: a single
+  # mismatch -- a response sent from inside another span, say -- shifts every
+  # later close by one, and `Appsignal.Tracer.deregister/1` no-ops silently when
+  # the span it is given was already removed by someone else.
+  #
+  # Stash the span in the process dictionary instead, so that each handler
+  # closes the span it opened. All of a request's events are emitted from the
+  # process serving it, and `[:phoenix, :endpoint, :start]` clears these keys, so
+  # a process serving one request after another does not carry them over.
+  defp put_span(key, span), do: Process.put(pdict_key(key), span)
+
+  defp take_span(key), do: Process.delete(pdict_key(key))
+
+  defp open?(key), do: Process.get(pdict_key(key), :closed) != :closed
+
+  defp pdict_key(key), do: {__MODULE__, key}
+
+  defp close_spans(spans) do
+    spans
+    |> Enum.uniq()
+    |> Enum.reject(&is_nil/1)
+    |> Enum.each(fn span -> @tracer.close_span(span) end)
+  end
+
+  # A request is starting on this process, so anything still registered for it
+  # is left over from an earlier one. Servers such as Bandit serve every request
+  # on a keep-alive connection from a single process, and `Appsignal.Monitor`
+  # only clears the registry once that process dies, so an unclosed span stays
+  # the process' root span: later requests are attributed to it, and their own
+  # spans become its children. Dropping the leftovers bounds any unbalanced
+  # event sequence to the one request it happened in.
+  defp discard_stale_spans do
+    _ = take_span(:render)
+    _ = take_span(:router_dispatch)
+    _ = take_span(:endpoint)
+
+    case @tracer.lookup(self()) do
+      [] ->
+        :ok
+
+      # Left behind by a previous request that ended in an exception. Clearing
+      # it is what re-enables tracing for this connection.
+      [{_pid, :ignore}] ->
+        delete_spans()
+
+      stale ->
+        _ =
+          Appsignal.IntegrationLogger.warn(
+            "Appsignal.Phoenix.EventHandler: discarding #{length(stale)} span(s) left over " <>
+              "from a previous request in #{inspect(self())}"
+          )
+
+        delete_spans()
+    end
+  end
+
+  # Deliberately not called through `@tracer`: the test double does not wrap
+  # `delete/1`. It reads the same registry as `Appsignal.Tracer` does, so tests
+  # assert on the registry itself rather than on a recorded call.
+  defp delete_spans, do: Appsignal.Tracer.delete(self())
 end
