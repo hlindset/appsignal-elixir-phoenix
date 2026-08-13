@@ -102,15 +102,26 @@ defmodule Appsignal.Phoenix.EventHandler do
     add_error(@tracer.root_span(), conn, reason, stack)
   end
 
-  def phoenix_error_rendered(_event, _measurements, metadata, _config) do
+  def phoenix_error_rendered(_event, _measurements, _metadata, _config) do
     # `Phoenix.Endpoint.RenderErrors` has rendered an error page, so the request
     # is over. Every other path has closed the root span by the time this event
-    # arrives; this one catches the exception `Phoenix.Router.__call__/5` never
-    # reports. It emits `[:phoenix, :router_dispatch, :start]` before running the
-    # pipeline, but only wraps the controller call in its `try/rescue`, so a
-    # raise in a pipeline plug emits neither `:stop` nor `:exception`.
+    # arrives, so what is left here is the one exception
+    # `Phoenix.Router.__call__/5` reports through neither dispatch event: a raise
+    # inside a router pipeline plug, which emits
+    # `[:phoenix, :router_dispatch, :start]` and then neither `:stop` nor
+    # `:exception`, because only the controller call is wrapped in its
+    # `try/rescue`.
+    #
+    # Discard the span rather than close it. The dispatch never finished, so
+    # nothing has named the root span -- `Phoenix.Controller.Pipeline` only puts
+    # `:phoenix_controller` and `:phoenix_action` on the conn once it invokes the
+    # action, and the router puts no route on it -- and closing it would report
+    # an action-less transaction that carries no error either, which is worse
+    # noise than the silence it replaces. Reporting these raises at all is a
+    # behaviour change that belongs in its own discussion; this handler only
+    # keeps the span from outliving the request.
     if open?(:endpoint) do
-      close_request(metadata)
+      discard_request()
     end
   end
 
@@ -228,6 +239,14 @@ defmodule Appsignal.Phoenix.EventHandler do
 
   defp pdict_key(key), do: {__MODULE__, key}
 
+  defp forget_spans do
+    _ = take_span(:render)
+    _ = take_span(:router_dispatch)
+    _ = take_span(:endpoint)
+
+    :ok
+  end
+
   defp close_spans(spans) do
     spans
     |> Enum.uniq()
@@ -235,17 +254,27 @@ defmodule Appsignal.Phoenix.EventHandler do
     |> Enum.each(fn span -> @tracer.close_span(span) end)
   end
 
+  # Drops the request's spans without closing them, so that nothing is reported
+  # for it.
+  defp discard_request do
+    forget_spans()
+    delete_spans()
+  end
+
   # A request is starting on this process, so anything still registered for it
   # is left over from an earlier one. Servers such as Bandit serve every request
   # on a keep-alive connection from a single process, and `Appsignal.Monitor`
   # only clears the registry once that process dies, so an unclosed span stays
   # the process' root span: later requests are attributed to it, and their own
-  # spans become its children. Dropping the leftovers bounds any unbalanced
-  # event sequence to the one request it happened in.
+  # spans become its children.
+  #
+  # This is load-bearing rather than a backstop, because no terminal event is
+  # guaranteed. `Phoenix.Endpoint.RenderErrors.__catch__/5` short-circuits on the
+  # `{:plug_conn, :sent}` message, so an error raised after the response was sent
+  # emits no `error_rendered` either. Dropping the leftovers bounds any such
+  # sequence to the one request it happened in.
   defp discard_stale_spans do
-    _ = take_span(:render)
-    _ = take_span(:router_dispatch)
-    _ = take_span(:endpoint)
+    forget_spans()
 
     case @tracer.lookup(self()) do
       [] ->

@@ -148,12 +148,23 @@ defmodule Appsignal.Phoenix.EventHandlerSpanLifecycleTest do
       # error page -- emitting `endpoint:stop` -- and then `error_rendered`.
       endpoint_start()
       router_dispatch_start()
-      endpoint_stop(conn("PageController#index", %{"foo" => "bar"}, 500))
-      error_rendered(conn("PageController#index", %{"foo" => "bar"}, 500))
+
+      # The conn carries no controller or action: the raise happened before
+      # `Phoenix.Controller.Pipeline` invoked one.
+      endpoint_stop(unrouted_conn())
+      error_rendered(unrouted_conn())
     end
 
-    test "closes the root span" do
+    test "leaves no span registered for the process" do
       assert [] == Tracer.lookup(self())
+    end
+
+    # Nothing named the root span: the dispatch never finished, and
+    # `Phoenix.Controller.Pipeline` only puts `:phoenix_controller` and
+    # `:phoenix_action` on the conn once it invokes the action. Closing it would
+    # report an action-less transaction that carries no error either.
+    test "discards the root span instead of reporting it" do
+      assert :error == Test.Tracer.get(:close_span)
     end
   end
 
@@ -258,6 +269,18 @@ defmodule Appsignal.Phoenix.EventHandlerSpanLifecycleTest do
         log: :debug
       }
     )
+  end
+
+  # What the conn looks like when a router pipeline plug raises: the router has
+  # run `prepare/1`, but no controller action has been invoked.
+  defp unrouted_conn do
+    %Plug.Conn{
+      params: %{"foo" => "bar"},
+      private: %{phoenix_router: PhoenixWeb.Router},
+      port: 80,
+      request_path: "/",
+      status: 500
+    }
   end
 
   defp conn(name, params, status \\ 200) do
