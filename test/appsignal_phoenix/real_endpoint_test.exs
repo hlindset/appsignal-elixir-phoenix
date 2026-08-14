@@ -1,14 +1,15 @@
 defmodule Appsignal.Phoenix.RealEndpointTest do
   @moduledoc """
-  The same span-lifetime properties as
-  `Appsignal.Phoenix.EventHandlerSpanLifecycleTest`, but driven through a real
-  `Phoenix.Endpoint` with a real `Plug.Telemetry` and a real router, rather than
-  by firing telemetry events by hand.
+  What `Appsignal.Phoenix.EventHandler` records for a request, and when it opens
+  and closes the spans it records it on, driven through a real `Phoenix.Endpoint`
+  with a real `Plug.Telemetry` and a real router.
 
-  Hand-fired events can only ever encode our reading of Phoenix: if the order we
-  believe in is wrong, those tests confirm the mistake. These call
-  `PhoenixWeb.RealEndpoint.call/2` and let Phoenix emit the events, so they hold
-  against whichever Phoenix version the suite runs on.
+  Firing the telemetry events by hand instead can only encode our reading of
+  Phoenix: if the order we believe in is wrong, the tests confirm the mistake
+  rather than catch it. These call `PhoenixWeb.RealEndpoint.call/2` -- no server,
+  no port -- and let Phoenix emit the events, so they hold against whichever
+  Phoenix version the suite runs on. Behaviour that only exists in newer versions
+  is tagged and excluded in `test/test_helper.exs` rather than asserted loosely.
 
   Everything happens in the test process, which is also what a keep-alive
   connection looks like: one process serving request after request.
@@ -404,6 +405,50 @@ defmodule Appsignal.Phoenix.RealEndpointTest do
     end
   end
 
+  # `Phoenix.Controller.render/3` emits `[:phoenix, :controller, :render, :*]`
+  # around the template render, which the handler turns into a child span. Those
+  # events do not exist before Phoenix 1.7.
+  describe "a request that renders a template" do
+    @describetag :phoenix_render_telemetry
+
+    setup do: [conn: get("/rendered")]
+
+    test "responds", %{conn: conn} do
+      assert conn.status == 200
+      assert conn.resp_body == "rendered"
+    end
+
+    test "leaves no span registered for the process" do
+      assert [] == Tracer.lookup(self())
+    end
+
+    test "names and categorises the render span" do
+      assert {:ok, [{span, "Render \"index\" (html) template from PhoenixWeb.RenderingView"}]} =
+               Test.Span.get(:set_name)
+
+      assert {:ok, [{^span, "appsignal:category", "render.phoenix_template"} | _]} =
+               Test.Span.get(:set_attribute)
+    end
+
+    test "records the template as tags on the root span" do
+      assert [
+               %{
+                 "phoenix_template" => "index",
+                 "phoenix_format" => "html",
+                 "phoenix_view" => "PhoenixWeb.RenderingView"
+               }
+             ] == sample_data("tags")
+
+      assert [endpoint_span()] == sample_data_spans("tags")
+    end
+
+    test "closes the render span before the root span" do
+      root = endpoint_span()
+
+      assert {:ok, [{^root}, {_dispatch}, {_render}]} = Test.Tracer.get(:close_span)
+    end
+  end
+
   # `Phoenix.Router.NoRouteError` never reaches a dispatch. Phoenix 1.7 added the
   # `maybe_raise/3` clause that swallows it; 1.6's `__catch__/5` re-raises
   # unconditionally. Either way the error page is rendered and sent, so
@@ -424,7 +469,12 @@ defmodule Appsignal.Phoenix.RealEndpointTest do
     end
 
     test "reports the request" do
-      refute :error == Test.Tracer.get(:close_span)
+      refute [] == closed_spans()
+    end
+
+    @tag :phoenix_renders_not_found
+    test "renders the error page" do
+      assert %Plug.Conn{status: 404} = get("/no-such-route")
     end
   end
 

@@ -67,6 +67,28 @@ defmodule PhoenixWeb.IgnoringRaisingController do
   end
 end
 
+defmodule PhoenixWeb.RenderingView do
+  @moduledoc false
+  def render("index.html", _assigns), do: "rendered"
+end
+
+defmodule PhoenixWeb.RenderingController do
+  @moduledoc false
+  use Phoenix.Controller, formats: [:html]
+
+  # Renders a template rather than calling `send_resp/3`, so Phoenix emits
+  # `[:phoenix, :controller, :render, :start | :stop]` around it.
+  def index(conn, _params) do
+    conn
+    # Phoenix 1.7 derives a default layout from the controller's namespace, which
+    # this test app has no module for.
+    |> put_layout(false)
+    |> put_view(PhoenixWeb.RenderingView)
+    |> put_format("html")
+    |> render("index.html")
+  end
+end
+
 defmodule PhoenixWeb.ForwardedRouter do
   @moduledoc false
   use Phoenix.Router
@@ -97,6 +119,7 @@ defmodule PhoenixWeb.RealRouter do
     get("/instrumented", PhoenixWeb.InstrumentedController, :index)
     get("/nested-instrumented", PhoenixWeb.NestedInstrumentController, :index)
     get("/raise", PhoenixWeb.Controller, :exception)
+    get("/rendered", PhoenixWeb.RenderingController, :index)
     get("/ignored", PhoenixWeb.IgnoringController, :index)
     get("/ignored-raise", PhoenixWeb.IgnoringRaisingController, :index)
     forward("/forwarded", PhoenixWeb.ForwardedRouter)
