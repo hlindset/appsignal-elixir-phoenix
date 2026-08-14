@@ -67,6 +67,38 @@ defmodule PhoenixWeb.IgnoringRaisingController do
   end
 end
 
+defmodule PhoenixWeb.ControllerPlugRaisingController do
+  @moduledoc false
+  use Phoenix.Controller, formats: [:html]
+
+  # A `plug` in the controller runs inside `Phoenix.Controller.Pipeline.call/2`,
+  # which `Phoenix.Router.__call__/5` invokes from inside its `try/rescue` -- so
+  # unlike a router pipeline plug, a raise here does emit
+  # `[:phoenix, :router_dispatch, :exception]`.
+  plug(:raise_before_action)
+
+  def index(conn, _params), do: Plug.Conn.send_resp(conn, 200, "unreachable")
+
+  defp raise_before_action(_conn, _opts), do: raise("raised in a controller plug")
+end
+
+defmodule PhoenixWeb.ControllerPlugHaltingController do
+  @moduledoc false
+  use Phoenix.Controller, formats: [:html]
+  import Plug.Conn
+
+  # The shape an authentication plug takes: respond and halt before the action.
+  plug(:halt_before_action)
+
+  def index(conn, _params), do: send_resp(conn, 200, "unreachable")
+
+  defp halt_before_action(conn, _opts) do
+    conn
+    |> send_resp(401, "denied")
+    |> halt()
+  end
+end
+
 defmodule PhoenixWeb.RenderingView do
   @moduledoc false
   def render("index.html", _assigns), do: "rendered"
@@ -120,6 +152,8 @@ defmodule PhoenixWeb.RealRouter do
     get("/nested-instrumented", PhoenixWeb.NestedInstrumentController, :index)
     get("/raise", PhoenixWeb.Controller, :exception)
     get("/rendered", PhoenixWeb.RenderingController, :index)
+    get("/controller-plug-raise", PhoenixWeb.ControllerPlugRaisingController, :index)
+    get("/controller-plug-halt", PhoenixWeb.ControllerPlugHaltingController, :index)
     get("/ignored", PhoenixWeb.IgnoringController, :index)
     get("/ignored-raise", PhoenixWeb.IgnoringRaisingController, :index)
     forward("/forwarded", PhoenixWeb.ForwardedRouter)

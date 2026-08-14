@@ -449,6 +449,69 @@ defmodule Appsignal.Phoenix.RealEndpointTest do
     end
   end
 
+  # A `plug` in a controller runs inside `Phoenix.Controller.Pipeline.call/2`,
+  # which `Phoenix.Router.__call__/5` invokes from inside its `try/rescue`. So
+  # unlike a raise in a *router pipeline* plug -- which emits no dispatch
+  # terminal event and is discarded -- this one is reported.
+  describe "a request whose controller plug raises" do
+    setup do
+      assert_raise RuntimeError, fn -> get("/controller-plug-raise") end
+
+      :ok
+    end
+
+    test "reports the error" do
+      assert {:ok, [{_span, :error, %RuntimeError{}, _stack}]} = Test.Span.get(:add_error)
+    end
+
+    test "closes the dispatch span and the root span" do
+      assert 2 == length(closed_spans())
+    end
+
+    test "ignores the process" do
+      assert [{_pid, :ignore}] = Tracer.lookup(self())
+    end
+
+    # Pre-existing gap, unchanged by this branch: the error is reported without
+    # an action name. A raise in the controller *action* arrives as a
+    # `Plug.Conn.WrapperError` carrying the conn as it was inside the controller,
+    # with `:phoenix_controller` and `:phoenix_action` set. A raise in a
+    # controller plug arrives unwrapped, and the metadata's conn is the one from
+    # before the controller ran, so `Appsignal.Metadata.name/1` has nothing to
+    # match. The dispatch metadata does carry `:route`, which `extract_name/1`
+    # could use, but `do_add_error/4` rebuilds the metadata as `%{conn: conn}`
+    # and drops it.
+    test "does not name the transaction" do
+      assert {:ok, [{_span, nil}]} = Test.Span.get(:set_name_if_nil)
+    end
+  end
+
+  # The shape an authentication plug takes. The controller pipeline halts, so
+  # `Phoenix.Router.__call__/5` takes its ordinary `else` branch and emits
+  # `router_dispatch:stop` -- this is a normal request, not an error.
+  describe "a request halted by a controller plug" do
+    setup do: [conn: get("/controller-plug-halt")]
+
+    test "responds", %{conn: conn} do
+      assert conn.status == 401
+    end
+
+    test "leaves no span registered for the process" do
+      assert [] == Tracer.lookup(self())
+    end
+
+    test "names the transaction after the controller it halted in" do
+      assert {:ok, [{root, "PhoenixWeb.ControllerPlugHaltingController#index"}]} =
+               Test.Span.get(:set_name_if_nil)
+
+      assert root == endpoint_span()
+    end
+
+    test "records the response status" do
+      assert [401] == Enum.map(sample_data("environment"), & &1["status"])
+    end
+  end
+
   # `Phoenix.Router.NoRouteError` never reaches a dispatch. Phoenix 1.7 added the
   # `maybe_raise/3` clause that swallows it; 1.6's `__catch__/5` re-raises
   # unconditionally. Either way the error page is rendered and sent, so
