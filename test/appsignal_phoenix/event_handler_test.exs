@@ -12,8 +12,9 @@ defmodule Appsignal.Phoenix.EventHandlerTest do
   describe "after receiving an endpoint-start event" do
     setup [:create_root_span, :endpoint_start_event]
 
-    # A request is starting, so the span created in `create_root_span/1` is
-    # provably left over from an earlier one: this span is the request's root.
+    # A request is starting, so the span created in `create_root_span/1` counts
+    # as left over from an earlier one and is discarded: this span is the
+    # request's root.
     test "starts a root span, discarding the span left over from an earlier request" do
       assert {:ok, [{"http_request", nil}]} = Test.Tracer.get(:create_span)
     end

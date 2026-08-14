@@ -4,15 +4,13 @@ defmodule Appsignal.Phoenix.RealEndpointTest do
   and closes the spans it records it on, driven through a real `Phoenix.Endpoint`
   with a real `Plug.Telemetry` and a real router.
 
-  Firing the telemetry events by hand instead can only encode our reading of
-  Phoenix: if the order we believe in is wrong, the tests confirm the mistake
-  rather than catch it. These call `PhoenixWeb.RealEndpoint.call/2` -- no server,
-  no port -- and let Phoenix emit the events, so they hold against whichever
-  Phoenix version the suite runs on. Behaviour that only exists in newer versions
-  is tagged and excluded in `test/test_helper.exs` rather than asserted loosely.
+  The tests call `PhoenixWeb.RealEndpoint.call/2` directly -- no server, no
+  port -- and let Phoenix emit the telemetry events, so the event order comes
+  from Phoenix rather than from the test. Behaviour that only exists in newer
+  Phoenix versions is tagged and excluded in `test/test_helper.exs`.
 
-  Everything happens in the test process, which is also what a keep-alive
-  connection looks like: one process serving request after request.
+  Everything runs in the test process. That also matches a keep-alive
+  connection, where one process serves request after request.
   """
   use ExUnit.Case
   alias Appsignal.{Test, Tracer}
@@ -176,8 +174,8 @@ defmodule Appsignal.Phoenix.RealEndpointTest do
     end
 
     # `set_span_data/2` writes the environment with `set_sample_data_if_nil`, so
-    # a root span shared between requests keeps the first one's path and status
-    # for ever.
+    # a root span shared between requests would keep the first request's path
+    # and status.
     test "reports each request with its own environment" do
       assert ["/ok", "/instrumented"] ==
                Enum.map(sample_data("environment"), & &1["request_path"])
@@ -185,9 +183,10 @@ defmodule Appsignal.Phoenix.RealEndpointTest do
       assert [200, 302] == Enum.map(sample_data("environment"), & &1["status"])
     end
 
-    # The metadata block is written with `set_sample_data`, which overwrites, so
-    # it followed the newest request even on the stale span -- the asymmetry that
-    # made the leak report one request's action with another's response.
+    # The metadata block is written with `set_sample_data`, which overwrites.
+    # On a leaked root span it followed the newest request while the other
+    # fields kept the first one, so the leak combined one request's action with
+    # another's response status.
     test "reports each request's response status as metadata" do
       {:ok, calls} = Test.Span.get(:set_sample_data)
 
@@ -195,9 +194,9 @@ defmodule Appsignal.Phoenix.RealEndpointTest do
                for({_span, "metadata", data} <- calls, do: data["response_status"])
     end
 
-    # The values above are recorded whether or not they take effect, so assert
-    # they were written to two different spans: on a leaked root span every one
-    # of them lands on the first request's span and is silently dropped.
+    # The test doubles record `set_sample_data_if_nil` calls even when they have
+    # no effect, so the value assertions above pass on a leaked root span too.
+    # Also assert the writes went to two different spans.
     test "writes each request's data to its own root span" do
       for key <- ["params", "session_data", "environment"] do
         assert [second, first] = sample_data_spans(key)
@@ -259,9 +258,9 @@ defmodule Appsignal.Phoenix.RealEndpointTest do
     end
   end
 
-  # `Appsignal.Tracer.ignore/0` only clears the registry. A span struct held
-  # anywhere else still closes, and closing is reporting, so the handler must
-  # check the registry before closing what it opened.
+  # `Appsignal.Tracer.ignore/0` only clears the registry. Closing a span struct
+  # held elsewhere still reports it, so the handler has to check the registry
+  # before closing the spans it opened.
   describe "a request that ignores itself" do
     setup do: [conn: get("/ignored")]
 
@@ -295,10 +294,9 @@ defmodule Appsignal.Phoenix.RealEndpointTest do
     end
   end
 
-  # No span is created for an ignored process, so nothing must track one either:
-  # if the handler counted these as open spans, the `error_rendered` cleanup would
-  # discard the registry -- `:ignore` marker included -- and re-enable tracing for
-  # a process the application asked to skip.
+  # No span is created for an ignored process. If the handler still tracked one,
+  # the `error_rendered` cleanup would see an open request and delete the
+  # process' registry entries, `:ignore` marker included.
   describe "a request against an already-ignored process whose pipeline plug raises" do
     setup do
       Tracer.ignore()
@@ -312,11 +310,11 @@ defmodule Appsignal.Phoenix.RealEndpointTest do
     end
   end
 
-  # The pipeline plug sends the response and then raises, so
-  # `RenderErrors.__catch__/5` short-circuits on `{:plug_conn, :sent}` and emits
-  # no `error_rendered`, and the raise happens outside `__call__/5`\'s
-  # `try/rescue` so no dispatch terminal event fires either. Nothing ends the
-  # request, which is why the discard at `endpoint:start` is load-bearing.
+  # The pipeline plug sends the response and then raises. The raise happens
+  # outside `__call__/5`\'s `try/rescue`, so no dispatch `:stop` or `:exception`
+  # fires, and `RenderErrors.__catch__/5` short-circuits on `{:plug_conn, :sent}`,
+  # so no `error_rendered` fires either. No event ends the request; its spans are
+  # only cleaned up when the next request starts.
   describe "a request that ends with no terminal event, followed by another" do
     setup do
       assert_raise RuntimeError, fn -> get("/sent/raise") end
@@ -397,8 +395,9 @@ defmodule Appsignal.Phoenix.RealEndpointTest do
     end
   end
 
-  # Without `Plug.Telemetry` there are no endpoint events, so the dispatch span
-  # is the request\'s root span and `error_rendered` is the only cleanup there is.
+  # Without `Plug.Telemetry` there are no endpoint events: the dispatch span is
+  # the request\'s root span, and after a pipeline raise `error_rendered` is the
+  # only event left to clean up on.
   describe "an endpoint that emits no endpoint events" do
     setup do
       start_supervised!(PhoenixWeb.NoTelemetryEndpoint)
@@ -489,23 +488,22 @@ defmodule Appsignal.Phoenix.RealEndpointTest do
       assert [{_pid, :ignore}] = Tracer.lookup(self())
     end
 
-    # Pre-existing gap, unchanged by this branch: the error is reported without
-    # an action name. A raise in the controller *action* arrives as a
-    # `Plug.Conn.WrapperError` carrying the conn as it was inside the controller,
-    # with `:phoenix_controller` and `:phoenix_action` set. A raise in a
-    # controller plug arrives unwrapped, and the metadata's conn is the one from
-    # before the controller ran, so `Appsignal.Metadata.name/1` has nothing to
-    # match. The dispatch metadata does carry `:route`, which `extract_name/1`
-    # could use, but `do_add_error/4` rebuilds the metadata as `%{conn: conn}`
-    # and drops it.
+    # The error is reported without an action name. A raise in the controller
+    # *action* arrives as a `Plug.Conn.WrapperError` whose conn has
+    # `:phoenix_controller` and `:phoenix_action` set; a raise in a controller
+    # plug arrives unwrapped, with the conn from before the controller ran, so
+    # `Appsignal.Metadata.name/1` finds nothing. The dispatch metadata does carry
+    # `:route`, which `extract_name/1` could use, but `do_add_error/4` rebuilds
+    # the metadata as `%{conn: conn}` and drops it.
     test "does not name the transaction" do
       assert {:ok, [{_span, nil}]} = Test.Span.get(:set_name_if_nil)
     end
   end
 
-  # The shape an authentication plug takes. The controller pipeline halts, so
-  # `Phoenix.Router.__call__/5` takes its ordinary `else` branch and emits
-  # `router_dispatch:stop` -- this is a normal request, not an error.
+  # A controller plug that responds and halts, like an authentication plug. The
+  # controller pipeline halts, `Phoenix.Router.__call__/5` takes its ordinary
+  # `else` branch and emits `router_dispatch:stop`: a normal request, not an
+  # error.
   describe "a request halted by a controller plug" do
     setup do: [conn: get("/controller-plug-halt")]
 

@@ -121,11 +121,10 @@ defmodule Appsignal.Phoenix.EventHandler do
     # Discard the span rather than close it. The dispatch never finished, so
     # nothing has named the root span -- `Phoenix.Controller.Pipeline` only puts
     # `:phoenix_controller` and `:phoenix_action` on the conn once it invokes the
-    # action, and the router puts no route on it -- and closing it would report
-    # an action-less transaction that carries no error either, which is worse
-    # noise than the silence it replaces. Reporting these raises at all is a
-    # behaviour change that belongs in its own discussion; this handler only
-    # keeps the span from outliving the request.
+    # action, and the router puts no route on it -- so closing it would report a
+    # transaction with no action and no error. These raises were not reported
+    # before either; reporting them is a separate decision, and this handler
+    # only keeps the spans from outliving the request.
     if in_request?() do
       discard_request()
     end
@@ -305,10 +304,10 @@ defmodule Appsignal.Phoenix.EventHandler do
   # the process' root span: later requests are attributed to it, and their own
   # spans become its children.
   #
-  # This is load-bearing rather than a backstop, because no terminal event is
-  # guaranteed. `Phoenix.Endpoint.RenderErrors.__catch__/5` short-circuits on the
+  # This cannot be left to the terminal events, because none is guaranteed:
+  # `Phoenix.Endpoint.RenderErrors.__catch__/5` short-circuits on the
   # `{:plug_conn, :sent}` message, so an error raised after the response was sent
-  # emits no `error_rendered` either. Dropping the leftovers bounds any such
+  # emits no `error_rendered` either. Dropping the leftovers here limits any such
   # sequence to the one request it happened in.
   defp discard_stale_spans do
     _ = take_spans()

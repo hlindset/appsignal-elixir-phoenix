@@ -15,9 +15,9 @@ Application.put_env(:phoenix_web, PhoenixWeb.NoTelemetryEndpoint,
 )
 
 # Some behaviour only exists in newer Phoenix versions, and the suite runs
-# against 1.6, 1.7 and 1.8 (see `.github/workflows/ci.yml`). Tests that depend on
-# it are tagged and excluded rather than written to tolerate both, so that what
-# is not covered on a given version is reported instead of silently weakened.
+# against 1.6, 1.7 and 1.8 (see `.github/workflows/ci.yml`). Tests that depend
+# on it are tagged and excluded on the versions that lack it; ExUnit reports
+# the excluded count, so the coverage difference stays visible.
 phoenix_version = :phoenix |> Application.spec(:vsn) |> to_string()
 
 exclude =

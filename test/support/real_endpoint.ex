@@ -10,10 +10,10 @@ defmodule PhoenixWeb.InstrumentedController do
   use Phoenix.Controller, formats: [:html]
   import Plug.Conn
 
-  # The shape `@decorate transaction_event()` compiles to: the response is sent
-  # while the instrumented span is the current span, so `Plug.Telemetry`'s
-  # `before_send` callback -- and with it `[:phoenix, :endpoint, :stop]` -- fires
-  # from inside it. This is issue #115.
+  # Sends the response inside `Appsignal.instrument/2`, which is what
+  # `@decorate transaction_event()` compiles to. `Plug.Telemetry`'s `before_send`
+  # callback -- and with it `[:phoenix, :endpoint, :stop]` -- then fires while
+  # the instrumented span is the current span. This is issue #115.
   def index(conn, _params) do
     Appsignal.instrument("instrumented_work", fn ->
       conn
@@ -46,8 +46,8 @@ defmodule PhoenixWeb.IgnoringController do
   import Plug.Conn
 
   # `Appsignal.Tracer.ignore/0` is the documented way to skip a request. It only
-  # clears the registry, so any span struct held elsewhere must not be closed --
-  # closing is reporting. `Appsignal.Phoenix.LiveView` does this and re-raises.
+  # clears the registry, so closing a span struct held elsewhere would still
+  # report it.
   def index(conn, _params) do
     Appsignal.Tracer.ignore()
     send_resp(conn, 200, "ignored")
@@ -58,9 +58,9 @@ defmodule PhoenixWeb.IgnoringRaisingController do
   @moduledoc false
   use Phoenix.Controller, formats: [:html]
 
-  # The shape `Appsignal.Phoenix.LiveView.instrument/5` produces when a
-  # disconnected mount raises: it reports on its own span, ignores the process,
-  # and re-raises, all in the request process.
+  # What `Appsignal.Phoenix.LiveView.instrument/5` does when a disconnected
+  # mount raises: it reports the error on its own span, ignores the process, and
+  # re-raises -- all in the request process.
   def index(_conn, _params) do
     Appsignal.Tracer.ignore()
     raise("raised after ignoring the process")
@@ -87,7 +87,7 @@ defmodule PhoenixWeb.ControllerPlugHaltingController do
   use Phoenix.Controller, formats: [:html]
   import Plug.Conn
 
-  # The shape an authentication plug takes: respond and halt before the action.
+  # Responds and halts before the action, like an authentication plug.
   plug(:halt_before_action)
 
   def index(conn, _params), do: send_resp(conn, 200, "unreachable")
