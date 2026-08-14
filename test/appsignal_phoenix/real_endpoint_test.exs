@@ -43,6 +43,66 @@ defmodule Appsignal.Phoenix.RealEndpointTest do
     end
   end
 
+  describe "the spans an ordinary request opens" do
+    setup do
+      get("/ok?query=value", session: %{"user" => "alice"})
+
+      :ok
+    end
+
+    # Recorded newest first: the dispatch span is opened as a child of the
+    # endpoint span, which is opened as a root span.
+    test "opens the dispatch span as a child of the root span" do
+      root = endpoint_span()
+
+      assert {:ok, [{"http_request", ^root}, {"http_request", nil}]} =
+               Test.Tracer.get(:create_span)
+    end
+
+    test "categorises both spans" do
+      root = endpoint_span()
+
+      assert {:ok,
+              [
+                {_dispatch, "appsignal:category", "call.phoenix_router_dispatch"},
+                {^root, "appsignal:category", "call.phoenix_endpoint"}
+              ]} = Test.Span.get(:set_attribute)
+    end
+
+    test "records the request's parameters" do
+      assert [%{"query" => "value"}] == sample_data("params")
+    end
+
+    test "records the request's session" do
+      assert [%{"user" => "alice"}] == sample_data("session_data")
+    end
+
+    test "records the request's environment" do
+      assert [
+               %{
+                 "host" => "www.example.com",
+                 "method" => "GET",
+                 "port" => 80,
+                 "request_path" => "/ok",
+                 "status" => 200
+               }
+             ] = sample_data("environment")
+    end
+
+    test "records the response as metadata" do
+      {:ok, calls} = Test.Span.get(:set_sample_data)
+
+      assert [
+               {_span, "metadata",
+                %{
+                  "request_method" => "GET",
+                  "request_path" => "/ok",
+                  "response_status" => 200
+                }}
+             ] = calls
+    end
+  end
+
   # Issue #115. `PhoenixWeb.InstrumentedController` sends its response from
   # inside `Appsignal.instrument/2`, which is what `@decorate transaction_event()`
   # compiles to, so `[:phoenix, :endpoint, :stop]` fires from within that span.
@@ -86,8 +146,8 @@ defmodule Appsignal.Phoenix.RealEndpointTest do
 
   describe "two requests served by one process" do
     setup do
-      get("/instrumented?first=1")
-      get("/ok?second=2")
+      get("/instrumented?first=1", session: %{"user" => "first"})
+      get("/ok?second=2", session: %{"user" => "second"})
 
       :ok
     end
@@ -108,6 +168,44 @@ defmodule Appsignal.Phoenix.RealEndpointTest do
 
     test "reports each request with its own parameters" do
       assert [%{"second" => "2"}, %{"first" => "1"}] == sample_data("params")
+    end
+
+    test "reports each request with its own session" do
+      assert [%{"user" => "second"}, %{"user" => "first"}] == sample_data("session_data")
+    end
+
+    # `set_span_data/2` writes the environment with `set_sample_data_if_nil`, so
+    # a root span shared between requests keeps the first one's path and status
+    # for ever.
+    test "reports each request with its own environment" do
+      assert ["/ok", "/instrumented"] ==
+               Enum.map(sample_data("environment"), & &1["request_path"])
+
+      assert [200, 302] == Enum.map(sample_data("environment"), & &1["status"])
+    end
+
+    # The metadata block is written with `set_sample_data`, which overwrites, so
+    # it followed the newest request even on the stale span -- the asymmetry that
+    # made the leak report one request's action with another's response.
+    test "reports each request's response status as metadata" do
+      {:ok, calls} = Test.Span.get(:set_sample_data)
+
+      assert [200, 302] ==
+               for({_span, "metadata", data} <- calls, do: data["response_status"])
+    end
+
+    # The values above are recorded whether or not they take effect, so assert
+    # they were written to two different spans: on a leaked root span every one
+    # of them lands on the first request's span and is silently dropped.
+    test "writes each request's data to its own root span" do
+      for key <- ["params", "session_data", "environment"] do
+        assert [second, first] = sample_data_spans(key)
+        refute first == second, "#{key} was written to the same span twice"
+      end
+
+      {:ok, calls} = Test.Span.get(:set_sample_data)
+      assert [second, first] = for({span, "metadata", _data} <- calls, do: span)
+      refute first == second
     end
   end
 
@@ -291,14 +389,16 @@ defmodule Appsignal.Phoenix.RealEndpointTest do
     end
 
     test "reports a request under the dispatch span" do
-      get("/ok", PhoenixWeb.NoTelemetryEndpoint)
+      get("/ok", endpoint: PhoenixWeb.NoTelemetryEndpoint)
 
       assert [] == Tracer.lookup(self())
       assert {:ok, [{_span, "PhoenixWeb.Controller#index"}]} = Test.Span.get(:set_name_if_nil)
     end
 
     test "discards a request whose router pipeline plug raises" do
-      assert_raise RuntimeError, fn -> get("/pipeline/raise", PhoenixWeb.NoTelemetryEndpoint) end
+      assert_raise RuntimeError, fn ->
+        get("/pipeline/raise", endpoint: PhoenixWeb.NoTelemetryEndpoint)
+      end
 
       assert [] == Tracer.lookup(self())
     end
@@ -377,8 +477,26 @@ defmodule Appsignal.Phoenix.RealEndpointTest do
     end
   end
 
-  defp get(path, endpoint \\ PhoenixWeb.RealEndpoint) do
-    endpoint.call(Plug.Test.conn(:get, path), endpoint.init([]))
+  defp get(path, opts \\ []) do
+    endpoint = Keyword.get(opts, :endpoint, PhoenixWeb.RealEndpoint)
+
+    conn =
+      case Keyword.get(opts, :session) do
+        nil -> Plug.Test.conn(:get, path)
+        session -> Plug.Test.init_test_session(Plug.Test.conn(:get, path), session)
+      end
+
+    endpoint.call(conn, endpoint.init([]))
+  end
+
+  # Which span each piece of sample data was written to. `set_sample_data_if_nil`
+  # is still *called* with the newest request's data on a stale root span; it
+  # simply has no effect, so asserting the values alone cannot tell the leak
+  # apart from the fix.
+  defp sample_data_spans(key) do
+    {:ok, calls} = Test.Span.get(:set_sample_data_if_nil)
+
+    for {span, call_key, _value} <- calls, call_key == key, do: span
   end
 
   defp sample_data(key) do
