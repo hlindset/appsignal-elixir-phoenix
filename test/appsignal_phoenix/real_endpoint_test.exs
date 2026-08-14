@@ -171,7 +171,7 @@ defmodule Appsignal.Phoenix.RealEndpointTest do
     end
 
     test "reports nothing" do
-      assert :error == Test.Tracer.get(:close_span)
+      assert [] == closed_spans()
     end
 
     test "keeps the process ignored" do
@@ -192,7 +192,7 @@ defmodule Appsignal.Phoenix.RealEndpointTest do
     end
 
     test "reports nothing" do
-      assert :error == Test.Tracer.get(:close_span)
+      assert [] == closed_spans()
     end
   end
 
@@ -253,7 +253,7 @@ defmodule Appsignal.Phoenix.RealEndpointTest do
     end
 
     test "reports nothing" do
-      assert :error == Test.Tracer.get(:close_span)
+      assert [] == closed_spans()
     end
 
     test "keeps the process ignored" do
@@ -365,6 +365,16 @@ defmodule Appsignal.Phoenix.RealEndpointTest do
       for {span, "appsignal:category", "call.phoenix_endpoint"} <- calls, do: span
 
     span
+  end
+
+  # Spans actually closed. `Appsignal.Tracer.close_span/1` accepts `nil` and does
+  # nothing with it, so a recorded call does not mean a span was reported --
+  # only a call carrying a real span does.
+  defp closed_spans do
+    case Test.Tracer.get(:close_span) do
+      {:ok, calls} -> for {%Appsignal.Span{} = span} <- calls, do: span
+      :error -> []
+    end
   end
 
   defp get(path, endpoint \\ PhoenixWeb.RealEndpoint) do
