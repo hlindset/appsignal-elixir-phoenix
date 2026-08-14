@@ -190,7 +190,7 @@ defmodule Appsignal.Phoenix.EventHandler do
   # router, the dispatch event otherwise, and the outermost dispatch event when a
   # `forward`ed router dispatched inside another one.
   defp close_root_span_unless_dispatching do
-    unless open?(:router_dispatch) do
+    if not open?(:router_dispatch) do
       close_spans([pop_span(:endpoint)])
     end
   end
