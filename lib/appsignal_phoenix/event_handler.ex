@@ -1,6 +1,11 @@
 defmodule Appsignal.Phoenix.EventHandler do
   @tracer Application.compile_env(:appsignal, :appsignal_tracer, Appsignal.Tracer)
   @span Application.compile_env(:appsignal, :appsignal_span, Appsignal.Span)
+
+  # Innermost first: the order spans are closed in when a request is closed or
+  # discarded as a whole.
+  @span_keys [:render, :router_dispatch, :endpoint]
+
   @moduledoc false
 
   require Logger
@@ -267,13 +272,15 @@ defmodule Appsignal.Phoenix.EventHandler do
 
   defp pdict_key(key), do: {__MODULE__, key}
 
-  # Every span still open for the request, innermost first.
+  # Removes and returns every span still open for the request, innermost first.
   defp take_spans do
-    Enum.flat_map([:render, :router_dispatch, :endpoint], fn key ->
-      spans = stack(key)
-      _ = Process.delete(pdict_key(key))
-      spans
-    end)
+    spans = Enum.flat_map(@span_keys, &stack/1)
+    clear_spans()
+    spans
+  end
+
+  defp clear_spans do
+    Enum.each(@span_keys, &Process.delete(pdict_key(&1)))
   end
 
   # Only spans that are still registered get closed. `Appsignal.Span.close/1`
@@ -293,7 +300,7 @@ defmodule Appsignal.Phoenix.EventHandler do
   # Drops the request's spans without closing them, so that nothing is reported
   # for it.
   defp discard_request do
-    _ = take_spans()
+    clear_spans()
     delete_spans()
   end
 
@@ -310,7 +317,7 @@ defmodule Appsignal.Phoenix.EventHandler do
   # emits no `error_rendered` either. Dropping the leftovers here limits any such
   # sequence to the one request it happened in.
   defp discard_stale_spans do
-    _ = take_spans()
+    clear_spans()
 
     case @tracer.lookup(self()) do
       [] ->
