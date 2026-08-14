@@ -24,6 +24,22 @@ defmodule PhoenixWeb.InstrumentedController do
   end
 end
 
+defmodule PhoenixWeb.NestedInstrumentController do
+  @moduledoc false
+  use Phoenix.Controller, formats: [:html]
+  import Plug.Conn
+
+  # The response is sent from the innermost of two nested instrumented spans, so
+  # `[:phoenix, :endpoint, :stop]` fires two frames below the dispatch span.
+  def index(conn, _params) do
+    Appsignal.instrument("outer_work", fn ->
+      Appsignal.instrument("inner_work", fn ->
+        send_resp(conn, 200, "nested")
+      end)
+    end)
+  end
+end
+
 defmodule PhoenixWeb.ForwardedRouter do
   @moduledoc false
   use Phoenix.Router
@@ -48,6 +64,7 @@ defmodule PhoenixWeb.RealRouter do
 
     get("/ok", PhoenixWeb.Controller, :index)
     get("/instrumented", PhoenixWeb.InstrumentedController, :index)
+    get("/nested-instrumented", PhoenixWeb.NestedInstrumentController, :index)
     get("/raise", PhoenixWeb.Controller, :exception)
     forward("/forwarded", PhoenixWeb.ForwardedRouter)
   end

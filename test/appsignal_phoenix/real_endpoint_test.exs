@@ -65,6 +65,25 @@ defmodule Appsignal.Phoenix.RealEndpointTest do
     end
   end
 
+  describe "a request whose response is sent from inside nested spans" do
+    setup do: [conn: get("/nested-instrumented")]
+
+    test "responds", %{conn: conn} do
+      assert conn.status == 200
+    end
+
+    test "leaves no span registered for the process" do
+      assert [] == Tracer.lookup(self())
+    end
+
+    test "names the span it closes last" do
+      assert {:ok, [{root} | _]} = Test.Tracer.get(:close_span)
+
+      assert {:ok, [{^root, "PhoenixWeb.NestedInstrumentController#index"}]} =
+               Test.Span.get(:set_name_if_nil)
+    end
+  end
+
   describe "two requests served by one process" do
     setup do
       get("/instrumented?first=1")
