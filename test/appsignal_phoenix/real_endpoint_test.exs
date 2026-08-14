@@ -527,6 +527,113 @@ defmodule Appsignal.Phoenix.RealEndpointTest do
     end
   end
 
+  # `Plug.Conn.WrapperError.reraise/4` only wraps `:error`, so a `throw` reaches
+  # `router_dispatch:exception` as the raw thrown value, with the conn from
+  # before the controller ran. The handler reports it -- with the kind recorded
+  # as `:error` and without an action name, like any unwrapped exception.
+  describe "a request whose controller throws" do
+    setup do
+      assert :thrown_from_controller == catch_throw(get("/throw"))
+
+      :ok
+    end
+
+    test "reports the thrown value as an error" do
+      assert {:ok, [{_span, :error, :thrown_from_controller, _stack}]} =
+               Test.Span.get(:add_error)
+    end
+
+    test "closes the dispatch span and the root span, then ignores the process" do
+      assert 2 == length(closed_spans())
+      assert [{_pid, :ignore}] = Tracer.lookup(self())
+    end
+  end
+
+  describe "a request whose controller exits" do
+    setup do
+      assert :exited_from_controller == catch_exit(get("/exit"))
+
+      :ok
+    end
+
+    test "reports the exit reason as an error" do
+      assert {:ok, [{_span, :error, :exited_from_controller, _stack}]} =
+               Test.Span.get(:add_error)
+    end
+
+    test "closes the dispatch span and the root span, then ignores the process" do
+      assert 2 == length(closed_spans())
+      assert [{_pid, :ignore}] = Tracer.lookup(self())
+    end
+  end
+
+  # The raise happens after `Plug.Telemetry` but before the router, so no
+  # dispatch events fire. It also reaches `Phoenix.Endpoint`'s own `catch`
+  # unwrapped, which hands `Phoenix.Endpoint.RenderErrors` the conn from before
+  # the plug pipeline ran -- without the `before_send` callback `Plug.Telemetry`
+  # registered -- so the error page's send fires no `endpoint:stop` either.
+  # `error_rendered` is the only event that ends the request, and it discards.
+  describe "a request whose endpoint plug raises" do
+    setup do
+      assert_raise RuntimeError, fn -> get("/endpoint-raise") end
+
+      :ok
+    end
+
+    test "leaves no span registered for the process" do
+      assert [] == Tracer.lookup(self())
+    end
+
+    test "reports no transaction" do
+      refute endpoint_span() in closed_spans()
+      assert :error == Test.Span.get(:set_name_if_nil)
+      assert :error == Test.Span.get(:add_error)
+    end
+  end
+
+  # `forward/2` to a plug that is not a router: one dispatch pair, and the conn
+  # never gets `:phoenix_controller`, so the transaction is named from the
+  # dispatch metadata's route via `extract_name/1`.
+  describe "a request forwarded to a plain plug" do
+    setup do: [conn: get("/bare/anything")]
+
+    test "responds", %{conn: conn} do
+      assert conn.status == 200
+    end
+
+    test "leaves no span registered for the process" do
+      assert [] == Tracer.lookup(self())
+    end
+
+    test "names the transaction after the route" do
+      root = endpoint_span()
+
+      assert {:ok, [{^root, "GET /bare"}]} = Test.Span.get(:set_name_if_nil)
+    end
+  end
+
+  # The pipeline halts without sending a response, so `endpoint:stop` never
+  # fires: `Phoenix.Router.__call__/5` takes its halted branch and
+  # `router_dispatch:stop` is the request's only terminal event.
+  describe "a request halted without a response" do
+    setup do: [conn: get("/silent/halt")]
+
+    test "sends no response", %{conn: conn} do
+      assert conn.state == :unset
+    end
+
+    test "leaves no span registered for the process" do
+      assert [] == Tracer.lookup(self())
+    end
+
+    test "closes the root span, named after the route" do
+      root = endpoint_span()
+
+      assert root in closed_spans()
+      assert {:ok, [{^root, "GET /silent/halt"}]} = Test.Span.get(:set_name_if_nil)
+    end
+  end
+
   # `Phoenix.Router.NoRouteError` never reaches a dispatch. Phoenix 1.7 added the
   # `maybe_raise/3` clause that swallows it; 1.6's `__catch__/5` re-raises
   # unconditionally. Either way the error page is rendered and sent, so

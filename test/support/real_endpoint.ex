@@ -121,6 +121,26 @@ defmodule PhoenixWeb.RenderingController do
   end
 end
 
+defmodule PhoenixWeb.ThrowingController do
+  @moduledoc false
+  use Phoenix.Controller, formats: [:html]
+
+  def index(_conn, _params), do: throw(:thrown_from_controller)
+end
+
+defmodule PhoenixWeb.ExitingController do
+  @moduledoc false
+  use Phoenix.Controller, formats: [:html]
+
+  def index(_conn, _params), do: exit(:exited_from_controller)
+end
+
+defmodule PhoenixWeb.BarePlug do
+  @moduledoc false
+  def init(opts), do: opts
+  def call(conn, _opts), do: Plug.Conn.send_resp(conn, 200, "bare")
+end
+
 defmodule PhoenixWeb.ForwardedRouter do
   @moduledoc false
   use Phoenix.Router
@@ -144,6 +164,10 @@ defmodule PhoenixWeb.RealRouter do
     plug(:send_then_raise)
   end
 
+  pipeline :halting_silently do
+    plug(:halt_without_response)
+  end
+
   scope "/" do
     pipe_through(:browser)
 
@@ -156,7 +180,10 @@ defmodule PhoenixWeb.RealRouter do
     get("/controller-plug-halt", PhoenixWeb.ControllerPlugHaltingController, :index)
     get("/ignored", PhoenixWeb.IgnoringController, :index)
     get("/ignored-raise", PhoenixWeb.IgnoringRaisingController, :index)
+    get("/throw", PhoenixWeb.ThrowingController, :index)
+    get("/exit", PhoenixWeb.ExitingController, :index)
     forward("/forwarded", PhoenixWeb.ForwardedRouter)
+    forward("/bare", PhoenixWeb.BarePlug)
   end
 
   scope "/pipeline" do
@@ -171,7 +198,18 @@ defmodule PhoenixWeb.RealRouter do
     get("/raise", PhoenixWeb.Controller, :index)
   end
 
+  scope "/silent" do
+    pipe_through(:halting_silently)
+
+    get("/halt", PhoenixWeb.Controller, :index)
+  end
+
   def passthrough(conn, _opts), do: conn
+
+  # Halts without sending a response, so `endpoint:stop` never fires and
+  # `Phoenix.Router.__call__/5` takes its halted branch: `router_dispatch:stop`
+  # is the request's only terminal event.
+  def halt_without_response(conn, _opts), do: Plug.Conn.halt(conn)
 
   def raise_in_pipeline(_conn, _opts), do: raise("raised in a router pipeline plug")
 
@@ -199,6 +237,12 @@ defmodule PhoenixWeb.RealEndpoint do
     conn
     |> Plug.Conn.send_resp(204, "")
     |> Plug.Conn.halt()
+  end
+
+  # An endpoint-level plug that raises before the router runs.
+  # `Phoenix.Endpoint.RenderErrors` renders the error page and re-raises.
+  def halt_before_router(%Plug.Conn{request_path: "/endpoint-raise"}, _opts) do
+    raise("raised in an endpoint plug")
   end
 
   def halt_before_router(conn, _opts), do: conn
