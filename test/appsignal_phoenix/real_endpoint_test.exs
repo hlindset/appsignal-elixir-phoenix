@@ -295,6 +295,23 @@ defmodule Appsignal.Phoenix.RealEndpointTest do
     end
   end
 
+  # No span is created for an ignored process, so nothing must track one either:
+  # if the handler counted these as open spans, the `error_rendered` cleanup would
+  # discard the registry -- `:ignore` marker included -- and re-enable tracing for
+  # a process the application asked to skip.
+  describe "a request against an already-ignored process whose pipeline plug raises" do
+    setup do
+      Tracer.ignore()
+      assert_raise RuntimeError, fn -> get("/pipeline/raise") end
+
+      :ok
+    end
+
+    test "keeps the process ignored" do
+      assert [{_pid, :ignore}] = Tracer.lookup(self())
+    end
+  end
+
   # The pipeline plug sends the response and then raises, so
   # `RenderErrors.__catch__/5` short-circuits on `{:plug_conn, :sent}` and emits
   # no `error_rendered`, and the raise happens outside `__call__/5`\'s

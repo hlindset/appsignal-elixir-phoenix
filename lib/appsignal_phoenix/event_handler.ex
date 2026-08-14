@@ -51,7 +51,7 @@ defmodule Appsignal.Phoenix.EventHandler do
 
     span =
       "http_request"
-      |> @tracer.create_span(@tracer.current_span())
+      |> @tracer.create_span(nil)
       |> @span.set_attribute("appsignal:category", "call.phoenix_endpoint")
 
     push_span(:endpoint, span)
@@ -241,6 +241,12 @@ defmodule Appsignal.Phoenix.EventHandler do
   # a process serving one request after another does not carry them over.
   # A stack rather than a slot per event, because these events nest: `forward`ing
   # to another router runs a second `router_dispatch` inside the first.
+  #
+  # `nil` is not pushed: `create_span/2` returns `nil` for an ignored process, and
+  # tracking a span that was never created would make `open?/1` and `in_request?/0`
+  # claim a request is being traced when it is not -- `phoenix_error_rendered/4`
+  # would then discard the registry, `:ignore` marker included.
+  defp push_span(_key, nil), do: nil
   defp push_span(key, span), do: Process.put(pdict_key(key), [span | stack(key)])
 
   defp pop_span(key) do
