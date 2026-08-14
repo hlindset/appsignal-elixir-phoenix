@@ -527,6 +527,40 @@ defmodule Appsignal.Phoenix.RealEndpointTest do
     end
   end
 
+  # The registry is keyed by pid and the handler's stacks live in the request
+  # process, so spans opened in a spawned process stay under that process' pid:
+  # the request is unaffected, and the Task's span is reported as its own
+  # `background_job` transaction. (`Appsignal.Tracer.register_current/1` is the
+  # upstream API for parenting cross-process work onto the request instead.)
+  describe "a request that instruments work inside a Task" do
+    setup do: [conn: get("/task")]
+
+    test "responds", %{conn: conn} do
+      assert conn.status == 200
+    end
+
+    test "leaves no span registered for the request process" do
+      assert [] == Tracer.lookup(self())
+    end
+
+    test "opens the Task's span as a root under the Task's pid" do
+      assert {:ok, [_root_close, _dispatch_close, _task_close] = _closes} =
+               Test.Tracer.get(:close_span)
+
+      assert {:ok, creates} = Test.Tracer.get(:create_span)
+
+      assert [{"background_job", nil}] =
+               for({"background_job", p} <- creates, do: {"background_job", p})
+    end
+
+    test "names the request's transaction as usual" do
+      root = endpoint_span()
+
+      assert {:ok, [{^root, "PhoenixWeb.TaskController#index"}]} =
+               Test.Span.get(:set_name_if_nil)
+    end
+  end
+
   # `Plug.Conn.WrapperError.reraise/4` only wraps `:error`, so a `throw` reaches
   # `router_dispatch:exception` as the raw thrown value, with the conn from
   # before the controller ran. The handler reports it -- with the kind recorded

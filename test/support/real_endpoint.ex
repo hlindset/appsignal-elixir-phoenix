@@ -135,6 +135,25 @@ defmodule PhoenixWeb.ExitingController do
   def index(_conn, _params), do: exit(:exited_from_controller)
 end
 
+defmodule PhoenixWeb.TaskController do
+  @moduledoc false
+  use Phoenix.Controller, formats: [:html]
+  import Plug.Conn
+
+  # Instruments work inside a `Task`. The span registry is keyed by pid and the
+  # handler's own state lives in the request process, so the Task's span lives
+  # under the Task's pid: a separate `background_job` root, opened and closed by
+  # `Appsignal.instrument/2` itself, invisible to the request's bookkeeping.
+  def index(conn, _params) do
+    Task.async(fn ->
+      Appsignal.instrument("task_work", fn -> :done end)
+    end)
+    |> Task.await()
+
+    send_resp(conn, 200, "ok")
+  end
+end
+
 defmodule PhoenixWeb.BarePlug do
   @moduledoc false
   def init(opts), do: opts
@@ -180,6 +199,7 @@ defmodule PhoenixWeb.RealRouter do
     get("/controller-plug-halt", PhoenixWeb.ControllerPlugHaltingController, :index)
     get("/ignored", PhoenixWeb.IgnoringController, :index)
     get("/ignored-raise", PhoenixWeb.IgnoringRaisingController, :index)
+    get("/task", PhoenixWeb.TaskController, :index)
     get("/throw", PhoenixWeb.ThrowingController, :index)
     get("/exit", PhoenixWeb.ExitingController, :index)
     forward("/forwarded", PhoenixWeb.ForwardedRouter)
