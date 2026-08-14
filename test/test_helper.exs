@@ -8,4 +8,10 @@ Application.put_env(:phoenix_web, PhoenixWeb.RealEndpoint,
   render_errors: [view: PhoenixWeb.RealErrorView, accepts: ~w(html)]
 )
 
+Application.put_env(:phoenix_web, PhoenixWeb.NoTelemetryEndpoint,
+  secret_key_base: String.duplicate("a", 64),
+  server: false,
+  render_errors: [view: PhoenixWeb.RealErrorView, accepts: ~w(html)]
+)
+
 ExUnit.start()

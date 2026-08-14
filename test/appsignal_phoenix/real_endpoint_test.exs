@@ -125,7 +125,9 @@ defmodule Appsignal.Phoenix.RealEndpointTest do
     end
 
     test "closes the root span last, after both dispatch spans" do
-      assert {:ok, [{root}, {_}, {_}]} = Test.Tracer.get(:close_span)
+      root = endpoint_span()
+
+      assert {:ok, [{^root}, {_}, {_}]} = Test.Tracer.get(:close_span)
       assert {:ok, [{^root, "PhoenixWeb.Controller#index"} | _]} = Test.Span.get(:set_name_if_nil)
     end
   end
@@ -149,6 +151,156 @@ defmodule Appsignal.Phoenix.RealEndpointTest do
     # that from being reported as a request in its own right.
     test "ignores the process rather than leaving a span registered" do
       assert [{_pid, :ignore}] = Tracer.lookup(self())
+    end
+
+    test "closes the dispatch span before the root span" do
+      root = endpoint_span()
+
+      assert {:ok, [{^root}, {_}]} = Test.Tracer.get(:close_span)
+    end
+  end
+
+  # `Appsignal.Tracer.ignore/0` only clears the registry. A span struct held
+  # anywhere else still closes, and closing is reporting, so the handler must
+  # check the registry before closing what it opened.
+  describe "a request that ignores itself" do
+    setup do: [conn: get("/ignored")]
+
+    test "responds", %{conn: conn} do
+      assert conn.status == 200
+    end
+
+    test "reports nothing" do
+      assert :error == Test.Tracer.get(:close_span)
+    end
+
+    test "keeps the process ignored" do
+      assert [{_pid, :ignore}] = Tracer.lookup(self())
+    end
+  end
+
+  describe "a request against an already-ignored process" do
+    setup do
+      Tracer.ignore()
+      get("/ok")
+
+      :ok
+    end
+
+    test "keeps the process ignored" do
+      assert [{_pid, :ignore}] = Tracer.lookup(self())
+    end
+
+    test "reports nothing" do
+      assert :error == Test.Tracer.get(:close_span)
+    end
+  end
+
+  # The pipeline plug sends the response and then raises, so
+  # `RenderErrors.__catch__/5` short-circuits on `{:plug_conn, :sent}` and emits
+  # no `error_rendered`, and the raise happens outside `__call__/5`\'s
+  # `try/rescue` so no dispatch terminal event fires either. Nothing ends the
+  # request, which is why the discard at `endpoint:start` is load-bearing.
+  describe "a request that ends with no terminal event, followed by another" do
+    setup do
+      assert_raise RuntimeError, fn -> get("/sent/raise") end
+      get("/ok?second=2")
+
+      :ok
+    end
+
+    test "leaves no span registered for the process" do
+      assert [] == Tracer.lookup(self())
+    end
+
+    test "reports the second request under its own root span" do
+      assert {:ok, [{_span, "PhoenixWeb.Controller#index"}]} = Test.Span.get(:set_name_if_nil)
+      assert [%{"second" => "2"}] == sample_data("params")
+    end
+  end
+
+  # A span registered for the process when a request starts can only be left over
+  # from an earlier one -- the registry is only cleaned up when the process dies,
+  # and one process serves every request on a keep-alive connection.
+  describe "a request on a process with a span left over from an earlier one" do
+    setup do
+      stale = Tracer.create_span("http_request")
+      get("/ok")
+
+      [stale: stale]
+    end
+
+    test "discards the leftover span", %{stale: stale} do
+      assert [] == Tracer.lookup(self())
+      refute stale == endpoint_span()
+    end
+
+    test "reports the request under its own root span" do
+      root = endpoint_span()
+
+      assert {:ok, [{^root, "PhoenixWeb.Controller#index"}]} = Test.Span.get(:set_name_if_nil)
+    end
+  end
+
+  # `Appsignal.Phoenix.LiveView.instrument/5` ignores the process and re-raises
+  # when a disconnected mount raises, which runs in the request process, so the
+  # exception reaches `router_dispatch:exception` with nothing registered.
+  describe "a request that ignores itself and then raises" do
+    setup do
+      assert_raise RuntimeError, fn -> get("/ignored-raise") end
+
+      :ok
+    end
+
+    test "reports nothing" do
+      assert :error == Test.Tracer.get(:close_span)
+    end
+
+    test "keeps the process ignored" do
+      assert [{_pid, :ignore}] = Tracer.lookup(self())
+    end
+  end
+
+  # An endpoint-level plug responds before the router, so there are no
+  # `router_dispatch` events and `endpoint:stop` is the request\'s last event.
+  describe "a request answered before the router runs" do
+    setup do: [conn: get("/halted")]
+
+    test "responds", %{conn: conn} do
+      assert conn.status == 204
+    end
+
+    test "leaves no span registered for the process" do
+      assert [] == Tracer.lookup(self())
+    end
+
+    test "closes the root span" do
+      root = endpoint_span()
+
+      assert {:ok, [{^root}]} = Test.Tracer.get(:close_span)
+    end
+  end
+
+  # Without `Plug.Telemetry` there are no endpoint events, so the dispatch span
+  # is the request\'s root span and `error_rendered` is the only cleanup there is.
+  describe "an endpoint that emits no endpoint events" do
+    setup do
+      start_supervised!(PhoenixWeb.NoTelemetryEndpoint)
+
+      :ok
+    end
+
+    test "reports a request under the dispatch span" do
+      get("/ok", PhoenixWeb.NoTelemetryEndpoint)
+
+      assert [] == Tracer.lookup(self())
+      assert {:ok, [{_span, "PhoenixWeb.Controller#index"}]} = Test.Span.get(:set_name_if_nil)
+    end
+
+    test "discards a request whose router pipeline plug raises" do
+      assert_raise RuntimeError, fn -> get("/pipeline/raise", PhoenixWeb.NoTelemetryEndpoint) end
+
+      assert [] == Tracer.lookup(self())
     end
   end
 
@@ -203,11 +355,20 @@ defmodule Appsignal.Phoenix.RealEndpointTest do
     end
   end
 
-  defp get(path) do
-    PhoenixWeb.RealEndpoint.call(
-      Plug.Test.conn(:get, path),
-      PhoenixWeb.RealEndpoint.init([])
-    )
+  # The span opened for `[:phoenix, :endpoint, :start]` -- the request's root
+  # span -- identified by the attribute the handler sets on it, so that close
+  # order can be asserted rather than assumed.
+  defp endpoint_span do
+    {:ok, calls} = Test.Span.get(:set_attribute)
+
+    [span] =
+      for {span, "appsignal:category", "call.phoenix_endpoint"} <- calls, do: span
+
+    span
+  end
+
+  defp get(path, endpoint \\ PhoenixWeb.RealEndpoint) do
+    endpoint.call(Plug.Test.conn(:get, path), endpoint.init([]))
   end
 
   defp sample_data(key) do

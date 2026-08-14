@@ -40,6 +40,33 @@ defmodule PhoenixWeb.NestedInstrumentController do
   end
 end
 
+defmodule PhoenixWeb.IgnoringController do
+  @moduledoc false
+  use Phoenix.Controller, formats: [:html]
+  import Plug.Conn
+
+  # `Appsignal.Tracer.ignore/0` is the documented way to skip a request. It only
+  # clears the registry, so any span struct held elsewhere must not be closed --
+  # closing is reporting. `Appsignal.Phoenix.LiveView` does this and re-raises.
+  def index(conn, _params) do
+    Appsignal.Tracer.ignore()
+    send_resp(conn, 200, "ignored")
+  end
+end
+
+defmodule PhoenixWeb.IgnoringRaisingController do
+  @moduledoc false
+  use Phoenix.Controller, formats: [:html]
+
+  # The shape `Appsignal.Phoenix.LiveView.instrument/5` produces when a
+  # disconnected mount raises: it reports on its own span, ignores the process,
+  # and re-raises, all in the request process.
+  def index(_conn, _params) do
+    Appsignal.Tracer.ignore()
+    raise("raised after ignoring the process")
+  end
+end
+
 defmodule PhoenixWeb.ForwardedRouter do
   @moduledoc false
   use Phoenix.Router
@@ -59,6 +86,10 @@ defmodule PhoenixWeb.RealRouter do
     plug(:raise_in_pipeline)
   end
 
+  pipeline :sending_then_raising do
+    plug(:send_then_raise)
+  end
+
   scope "/" do
     pipe_through(:browser)
 
@@ -66,6 +97,8 @@ defmodule PhoenixWeb.RealRouter do
     get("/instrumented", PhoenixWeb.InstrumentedController, :index)
     get("/nested-instrumented", PhoenixWeb.NestedInstrumentController, :index)
     get("/raise", PhoenixWeb.Controller, :exception)
+    get("/ignored", PhoenixWeb.IgnoringController, :index)
+    get("/ignored-raise", PhoenixWeb.IgnoringRaisingController, :index)
     forward("/forwarded", PhoenixWeb.ForwardedRouter)
   end
 
@@ -75,9 +108,24 @@ defmodule PhoenixWeb.RealRouter do
     get("/raise", PhoenixWeb.Controller, :index)
   end
 
+  scope "/sent" do
+    pipe_through(:sending_then_raising)
+
+    get("/raise", PhoenixWeb.Controller, :index)
+  end
+
   def passthrough(conn, _opts), do: conn
 
   def raise_in_pipeline(_conn, _opts), do: raise("raised in a router pipeline plug")
+
+  # Sends the response and then raises, so `Phoenix.Endpoint.RenderErrors`
+  # short-circuits on the `{:plug_conn, :sent}` message and emits no
+  # `error_rendered`, and the pipeline raise emits no dispatch terminal event.
+  # The request therefore ends with no terminal event at all.
+  def send_then_raise(conn, _opts) do
+    Plug.Conn.send_resp(conn, 200, "sent")
+    raise("raised after the response was sent")
+  end
 end
 
 defmodule PhoenixWeb.RealEndpoint do
@@ -85,5 +133,25 @@ defmodule PhoenixWeb.RealEndpoint do
   use Phoenix.Endpoint, otp_app: :phoenix_web
 
   plug(Plug.Telemetry, event_prefix: [:phoenix, :endpoint])
+  plug(:halt_before_router)
+  plug(PhoenixWeb.RealRouter)
+
+  # An endpoint-level plug that responds before the router runs, so the request
+  # produces no `router_dispatch` events at all.
+  def halt_before_router(%Plug.Conn{request_path: "/halted"} = conn, _opts) do
+    conn
+    |> Plug.Conn.send_resp(204, "")
+    |> Plug.Conn.halt()
+  end
+
+  def halt_before_router(conn, _opts), do: conn
+end
+
+# An endpoint that does not plug `Plug.Telemetry`, so it emits no endpoint
+# events and the dispatch span is the request\'s root span.
+defmodule PhoenixWeb.NoTelemetryEndpoint do
+  @moduledoc false
+  use Phoenix.Endpoint, otp_app: :phoenix_web
+
   plug(PhoenixWeb.RealRouter)
 end
