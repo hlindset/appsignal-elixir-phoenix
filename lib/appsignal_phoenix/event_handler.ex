@@ -74,7 +74,9 @@ defmodule Appsignal.Phoenix.EventHandler do
     # that halted before the router, `Plug.Static`, or an error page rendered by
     # `Phoenix.Endpoint.RenderErrors` for a `Phoenix.Router.NoRouteError` -- and
     # this is the last event for the request.
-    close_root_span_unless_dispatching()
+    if not open?(:router_dispatch) do
+      close_spans([pop_span(:endpoint)])
+    end
   end
 
   def phoenix_router_dispatch_start(_event, _measurements, _metadata, _config) do
@@ -89,10 +91,19 @@ defmodule Appsignal.Phoenix.EventHandler do
   end
 
   def phoenix_router_dispatch_stop(_event, _measurements, metadata, _config) do
-    _ = set_span_data(@tracer.root_span(), metadata)
-
     close_spans([pop_span(:router_dispatch)])
-    close_root_span_unless_dispatching()
+
+    # The root span outlives every other span this module opens, and is closed
+    # by whichever of this event and `[:phoenix, :endpoint, :stop]` arrives with
+    # no dispatch left in flight. A `forward`ed router dispatches inside another
+    # dispatch and each level emits its own stop event, so only the outermost
+    # one closes the root span -- and only it describes the root span, too: its
+    # conn is the one the response was sent on, and `set_span_data/2` overwrites
+    # the metadata block, so an inner dispatch's write would be replaced anyway.
+    if not open?(:router_dispatch) do
+      _ = set_span_data(@tracer.root_span(), metadata)
+      close_spans([pop_span(:endpoint)])
+    end
   end
 
   def phoenix_router_dispatch_exception(
@@ -185,18 +196,6 @@ defmodule Appsignal.Phoenix.EventHandler do
 
   def phoenix_template_render_stop(_event, _measurements, _metadata, _config) do
     close_spans([pop_span(:render)])
-  end
-
-  # The request's root span outlives every other span this module opens, so it is
-  # closed by whichever of `[:phoenix, :endpoint, :stop]` and
-  # `[:phoenix, :router_dispatch, :stop]` arrives with no dispatch left in
-  # flight. That is the endpoint event when the response never reached the
-  # router, the dispatch event otherwise, and the outermost dispatch event when a
-  # `forward`ed router dispatched inside another one.
-  defp close_root_span_unless_dispatching do
-    if not open?(:router_dispatch) do
-      close_spans([pop_span(:endpoint)])
-    end
   end
 
   defp set_span_data(span, %{conn: conn} = metadata) do

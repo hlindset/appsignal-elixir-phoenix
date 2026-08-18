@@ -419,6 +419,20 @@ defmodule Appsignal.Phoenix.RealEndpointTest do
 
       assert [] == Tracer.lookup(self())
     end
+
+    # A `forward`ed router emits a `router_dispatch:stop` per level. Without an
+    # endpoint span, the outer dispatch span is the root span, and only the
+    # outermost stop event describes it: the metadata block is written with
+    # `set_sample_data`, so a second write would overwrite the first.
+    test "describes a request through a forwarded router once" do
+      get("/forwarded/ok", endpoint: PhoenixWeb.NoTelemetryEndpoint)
+
+      assert [] == Tracer.lookup(self())
+      assert {:ok, [{_root, "PhoenixWeb.Controller#index"}]} = Test.Span.get(:set_name_if_nil)
+
+      {:ok, calls} = Test.Span.get(:set_sample_data)
+      assert [{_root, "metadata", _data}] = calls
+    end
   end
 
   # `Phoenix.Controller.render/3` emits `[:phoenix, :controller, :render, :*]`
